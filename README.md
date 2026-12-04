@@ -48,6 +48,7 @@ buffer limited to a **28-bit DMA mask**.
 | **User interface** | `/dev/eduN` misc device: ioctls for info, liveness, factorial, IRQ raise, DMA to/from the device; read-only uncached `mmap` of BAR0 |
 | **Hot-unplug** | the device struct is reference counted and outlives open files; `remove()` marks it dead and **zaps live user mappings**, so later ioctls return `-ENODEV` and touching a stale mapping raises SIGBUS instead of reaching a dead BAR |
 | **sysfs** | `irq_count`, `spurious_irqs`, `timeouts`, `irq_mode` under the PCI device |
+| **Stress fault injection** | `drop_irq_ppm=N` loses N completions per million interrupts, producing the intermittent timeouts that [driver-stress-log-triage](https://github.com/hjsanjana/driver-stress-log-triage) has to detect |
 
 ## The diagnostic suite (`diag/edu_diag.cpp`)
 

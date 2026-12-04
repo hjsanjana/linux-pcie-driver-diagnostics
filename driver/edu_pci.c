@@ -22,6 +22,8 @@
  *     structure is reference counted, later ioctls return -ENODEV and live
  *     mmaps are zapped (accesses fault instead of touching a dead BAR)
  *   - counters in sysfs (irq_count, spurious_irqs, timeouts, irq_mode)
+ *   - `drop_irq_ppm`: a fault-injection knob that loses completions at a
+ *     chosen rate, used by stress testing to create intermittent timeouts
  */
 #include <linux/module.h>
 #include <linux/pci.h>
@@ -87,6 +89,11 @@ static int fail_at;
 module_param(fail_at, int, 0444);
 MODULE_PARM_DESC(fail_at, "Fault injection: force probe step N (1..9) to fail");
 
+static unsigned int drop_irq_ppm;
+module_param(drop_irq_ppm, uint, 0644);
+MODULE_PARM_DESC(drop_irq_ppm,
+		 "Fault injection for stress testing: lose this many completions per million interrupts");
+
 static DEFINE_IDA(edu_ida);
 
 struct edu_dev {
@@ -116,6 +123,7 @@ struct edu_dev {
 	atomic64_t irq_count;
 	atomic64_t spurious;
 	atomic64_t timeouts;
+	atomic64_t dropped;		/* completions lost on purpose (drop_irq_ppm) */
 	u32 id;
 };
 
@@ -141,6 +149,12 @@ static irqreturn_t edu_irq(int irq, void *data)
 
 	spin_lock_irqsave(&edu->irq_lock, flags);
 	if (edu->wait_mask & status) {
+		if (unlikely(drop_irq_ppm) && get_random_u32_below(1000000) < drop_irq_ppm) {
+			/* injected fault: behave like a lost completion */
+			atomic64_inc(&edu->dropped);
+			spin_unlock_irqrestore(&edu->irq_lock, flags);
+			return IRQ_HANDLED;
+		}
 		edu->seen |= status & edu->wait_mask;
 		if ((edu->seen & edu->wait_mask) == edu->wait_mask)
 			complete(&edu->done);
@@ -178,6 +192,8 @@ static int edu_wait(struct edu_dev *edu, ktime_t t0, u64 *latency_ns, u32 *seen)
 	if (!left && (edu->seen & edu->wait_mask) != edu->wait_mask) {
 		ret = -ETIMEDOUT;
 		atomic64_inc(&edu->timeouts);
+		dev_warn_ratelimited(&edu->pdev->dev, "%s: timed out waiting for interrupt (wanted %#x, saw %#x)\n",
+				     edu->name, edu->wait_mask, edu->seen);
 	}
 	if (seen)
 		*seen = edu->seen;
