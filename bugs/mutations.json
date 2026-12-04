@@ -1,0 +1,56 @@
+[
+  {
+    "id": "unwind_leaks_regions",
+    "desc": "Probe error path forgets pci_release_regions() - the BAR stays claimed after a failed probe",
+    "find": "err_regions:\n\tpci_release_regions(pdev);",
+    "replace": "err_regions:"
+  },
+  {
+    "id": "irq_not_acknowledged",
+    "desc": "Interrupt handler reads the status but never writes the acknowledge register",
+    "find": "\tiowrite32(status, edu->bar0 + REG_IRQ_ACK);\n",
+    "replace": ""
+  },
+  {
+    "id": "no_bus_master",
+    "desc": "pci_set_master() missing - the device cannot initiate DMA",
+    "find": "\tpci_set_master(pdev);\n",
+    "replace": ""
+  },
+  {
+    "id": "dma_direction_flag",
+    "desc": "Device-to-RAM DMA programmed without the TO_RAM direction bit",
+    "find": "(to_dev ? 0 : DMA_CMD_TO_RAM)",
+    "replace": "0"
+  },
+  {
+    "id": "copy_before_dma_complete",
+    "desc": "Device-to-RAM data copied to user space before waiting for the DMA completion interrupt",
+    "find": "\tret = edu_wait(edu, t0, &d->latency_ns, NULL);\n\tif (ret)\n\t\treturn ret;\n\tif (!to_dev) {\n\t\tdma_rmb();\n\t\tif (copy_to_user(ubuf, edu->dma_buf, d->len))\n\t\t\treturn -EFAULT;\n\t}",
+    "replace": "\tif (!to_dev && copy_to_user(ubuf, edu->dma_buf, d->len))\n\t\treturn -EFAULT;\n\tret = edu_wait(edu, t0, &d->latency_ns, NULL);\n\tif (ret)\n\t\treturn ret;"
+  },
+  {
+    "id": "dma_bounds_overflow",
+    "desc": "DMA bounds check written as offset + len > size (32-bit overflow lets a huge offset through)",
+    "find": "\tif (!d->len || d->len > EDU_DMA_BUF_SIZE || d->dev_offset >= EDU_DMA_BUF_SIZE ||\n\t    d->len > EDU_DMA_BUF_SIZE - d->dev_offset)",
+    "replace": "\tif (!d->len || d->dev_offset + d->len > EDU_DMA_BUF_SIZE)"
+  },
+  {
+    "id": "mmap_not_revoked",
+    "desc": "remove() leaves user mappings of BAR0 alive after the device is gone",
+    "find": "\tif (edu->mapping)\t\t\t/* revoke live user mappings of BAR0 */\n\t\tunmap_mapping_range(edu->mapping, 0, 0, 1);\n",
+    "replace": ""
+  },
+  {
+    "id": "ioctl_after_remove",
+    "desc": "ioctl does not check the removed flag - it touches an unmapped BAR after hot-unplug",
+    "find": "\tif (edu->dead) {\n\t\tret = -ENODEV;\n\t\tgoto out;\n\t}\n\n\tswitch (cmd) {",
+    "replace": "\tif (false && edu->dead) {\n\t\tret = -ENODEV;\n\t\tgoto out;\n\t}\n\n\tswitch (cmd) {"
+  },
+  {
+    "id": "ida_leak_on_remove",
+    "desc": "remove() never returns the device index - /dev/edu0 disappears after a reload",
+    "find": "\tida_free(&edu_ida, edu->index);\n\tdev_info(&pdev->dev, \"%s removed",
+    "replace": "\tdev_info(&pdev->dev, \"%s removed"
+  }
+]

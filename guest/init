@@ -1,0 +1,120 @@
+#!/bin/busybox sh
+# -----------------------------------------------------------------------------
+# Guest init: the whole driver validation sequence runs here, inside QEMU.
+#
+#   1. enumeration       edu functions visible on the PCI bus before any driver
+#   2. probe unwinding   fail_at=1..9: every probe step forced to fail; each time
+#                        nothing may stay bound, mapped, requested or enabled
+#   3. MSI run           full C++ diagnostic suite on every device
+#   4. hot-unplug        remove a function under an open fd + mmap, rescan
+#   5. INTx run          diagnostic suite again with legacy (shared) interrupts
+#   6. load/unload       repeated insmod/rmmod cycles, alternating IRQ modes
+#   7. kernel log        no BUG/WARNING/Oops/refcount/leak reports anywhere
+#
+# Results are printed as EDU-TEST lines for scripts/run_vm.py to parse.
+# -----------------------------------------------------------------------------
+/bin/busybox --install -s /bin
+export PATH=/bin
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+mkdir -p /tmp && : > /tmp/dmesg.txt
+
+MOD=/lib/edu_pci.ko
+NDEV=$(sed -n 's/.*edu_ndev=\([0-9]*\).*/\1/p' /proc/cmdline); NDEV=${NDEV:-2}
+SEED=$(sed -n 's/.*edu_seed=\([0-9]*\).*/\1/p' /proc/cmdline); SEED=${SEED:-1}
+CYCLES=$(sed -n 's/.*edu_cycles=\([0-9]*\).*/\1/p' /proc/cmdline); CYCLES=${CYCLES:-20}
+
+res() {   # res <test> <PASS|FAIL> <detail>
+  echo "EDU-TEST {\"test\":\"$1\",\"dev\":\"-\",\"status\":\"$2\",\"ms\":0,\"detail\":\"$3\"}"
+}
+
+edu_functions() {
+  for d in /sys/bus/pci/devices/*; do
+    [ "$(cat $d/vendor)" = 0x1234 ] && [ "$(cat $d/device)" = 0x11e8 ] && echo "$d"
+  done
+}
+
+bound_count() { ls -d /sys/bus/pci/drivers/edu_pci/0000:* 2>/dev/null | wc -l; }
+
+# Everything a probe/remove could leak, as one line ("" = clean)
+leaks() {
+  out=""
+  grep -q edu_pci /proc/iomem && out="$out iomem-region"
+  grep -qE ' edu[0-9]+$' /proc/interrupts && out="$out irq-handler"
+  ls /sys/class/misc 2>/dev/null | grep -q '^edu' && out="$out misc-device"
+  for d in $(edu_functions); do
+    [ "$(cat $d/enable)" != 0 ] && out="$out enabled:${d##*/}"
+    [ -d $d/msi_irqs ] && [ -n "$(ls $d/msi_irqs 2>/dev/null)" ] && out="$out msi-vectors:${d##*/}"
+  done
+  echo "$out"
+}
+
+echo "EDU-BOOT kernel $(uname -r), $(grep -c ^processor /proc/cpuinfo) CPUs"
+
+# -------------------------------------------------------------------- 1. enumeration
+n=$(edu_functions | wc -l)
+if [ "$n" -eq "$NDEV" ]; then
+  res enumeration PASS "$n edu functions (1234:11e8) on the PCI bus: $(edu_functions | sed 's#.*/##' | tr '\n' ' ')"
+else
+  res enumeration FAIL "found $n edu functions, expected $NDEV"
+fi
+
+# -------------------------------------------------------------------- 2. probe unwinding
+for step in 1 2 3 4 5 6 7 8 9; do
+  echo "EDU-START probe_unwind_step$step -"
+  dmesg -c >> /tmp/dmesg.txt          # keep every phase's log for step 7
+  if ! insmod $MOD fail_at=$step; then res probe_unwind_step$step FAIL "insmod failed"; continue; fi
+  b=$(bound_count); l1=$(leaks)
+  injected=$(dmesg | grep -c "probe step $step forced to fail")
+  rmmod edu_pci; l2=$(leaks)
+  if [ "$b" -eq 0 ] && [ -z "$l1" ] && [ -z "$l2" ] && [ "$injected" -eq "$NDEV" ]; then
+    res probe_unwind_step$step PASS "step $step failed on all $NDEV functions; nothing bound or leaked"
+  else
+    res probe_unwind_step$step FAIL "bound=$b injected=$injected leaks-after-probe='$l1' leaks-after-rmmod='$l2'"
+  fi
+done
+
+# -------------------------------------------------------------------- 3. MSI run
+insmod $MOD use_msi=1
+b=$(bound_count)
+[ "$b" -eq "$NDEV" ] && res probe_msi PASS "$b functions bound with MSI after the fault-injection runs" \
+                     || res probe_msi FAIL "only $b of $NDEV functions bound"
+/bin/edu_diag --all --seed $SEED
+
+# -------------------------------------------------------------------- 4. hot-unplug
+/bin/edu_diag --hotplug --dev /dev/edu0
+rmmod edu_pci
+l=$(leaks); [ -z "$l" ] && res unload_after_msi PASS "no resources left after rmmod" || res unload_after_msi FAIL "leaked:$l"
+
+# -------------------------------------------------------------------- 5. INTx run
+insmod $MOD use_msi=0
+/bin/edu_diag --all --quick --seed $((SEED + 1))
+rmmod edu_pci
+l=$(leaks); [ -z "$l" ] && res unload_after_intx PASS "no resources left after rmmod" || res unload_after_intx FAIL "leaked:$l"
+
+# -------------------------------------------------------------------- 6. load/unload cycles
+echo "EDU-START load_unload_cycles -"
+bad=0
+i=0
+while [ $i -lt $CYCLES ]; do
+  m=$((i % 2))
+  insmod $MOD use_msi=$m || bad=$((bad + 1))
+  [ "$(bound_count)" -eq "$NDEV" ] || bad=$((bad + 1))
+  [ -c /dev/edu0 ] || bad=$((bad + 1))
+  rmmod edu_pci || bad=$((bad + 1))
+  [ -z "$(leaks)" ] || bad=$((bad + 1))
+  i=$((i + 1))
+done
+[ $bad -eq 0 ] && res load_unload_cycles PASS "$CYCLES insmod/rmmod cycles (MSI and INTx alternating), clean every time" \
+               || res load_unload_cycles FAIL "$bad problems in $CYCLES cycles"
+
+# -------------------------------------------------------------------- 7. kernel log
+dmesg -c >> /tmp/dmesg.txt
+problems=$(grep -E 'BUG:|WARNING:|Oops|Call Trace|general protection|refcount_t|use-after-free|kmemleak|bad page' /tmp/dmesg.txt | head -3 | tr '"' "'" | tr '\n' '|')
+[ -z "$problems" ] && res kernel_log PASS "no BUG/WARNING/Oops/refcount reports in $(wc -l < /tmp/dmesg.txt) dmesg lines" \
+                   || res kernel_log FAIL "$problems"
+grep -E 'edu' /tmp/dmesg.txt | tail -12 | sed 's/^/EDU-DMESG /'
+
+echo "EDU-DONE"
+poweroff -f

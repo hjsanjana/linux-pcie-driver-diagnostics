@@ -1,0 +1,5 @@
+The kernel module in this directory (edu_pci.c, edu_ioctl.h, Kbuild, Makefile)
+is licensed under the GNU General Public License version 2 only
+(SPDX-License-Identifier: GPL-2.0), as required for code that links into the
+Linux kernel. edu_ioctl.h carries the Linux-syscall-note so user space may
+include it freely. Full text: https://www.gnu.org/licenses/old-licenses/gpl-2.0.txt

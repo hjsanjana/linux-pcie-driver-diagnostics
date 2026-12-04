@@ -1,0 +1,2 @@
+obj-m := edu_pci.o
+ccflags-y := -Wall -Werror
